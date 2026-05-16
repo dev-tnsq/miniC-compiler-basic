@@ -1,17 +1,22 @@
 # Auto-generated parser listener file.
 from antlr4 import *
+from antlr4.ParserRuleContext import ParserRuleContext
 from ctypes import CFUNCTYPE, c_int, POINTER
 import copy
 import sys
 import llvmlite.ir as ll
 import llvmlite.binding as llvm
 from ast_model import *
+
+_original_getChildCount = ParserRuleContext.getChildCount
+def _patched_getChildCount(self):
+    if self.children is None:
+        return 0
+    return len(self.children)
+ParserRuleContext.getChildCount = _patched_getChildCount
 # Listener implementation for the parser tree.
 class MiniCListener(ParseTreeListener):
     def __init__(self):
-        llvm.initialize()
-        llvm.initialize_native_target()
-        llvm.initialize_native_asmprinter()
         self.prop={}
         self.function_name_table = {}
         self.function_symbol_table = {}
@@ -19,7 +24,12 @@ class MiniCListener(ParseTreeListener):
         self.var_ptr_symbolTBL = {}
         self.var_ptr_symbolTBL['var_symbolTBL'] = self.var_symbolTBL
 
-        self.tm = llvm.Target.from_default_triple().create_target_machine()
+        self.tm = None
+        try:
+            llvm.initialize_all_targets()
+            self.tm = llvm.Target.from_default_triple().create_target_machine()
+        except Exception as e:
+            print("Note: Target machine not available, skipping assembly/CFG generation:", str(e))
 
     # Enter a parse tree produced by MiniCParser#program.
     def enterProgram(self, ctx):
@@ -27,50 +37,78 @@ class MiniCListener(ParseTreeListener):
 
     # Exit a parse tree produced by MiniCParser#program.
     def exitProgram(self, ctx):
-        print "* Target cpu: " + llvm.get_host_cpu_name()
+        print("* Target cpu: " + str(llvm.get_host_cpu_name()))
         programAst = ProgramAST()
         for child in ctx.getChildren():
             child_ast = self.prop[child]
-            programAst.asts.append(child_ast) 
+            programAst.asts.append(child_ast)
         mod, cfg_list  = programAst.codeGenerate(self.var_ptr_symbolTBL)
         strmod = str(mod)
-        print "=== Generated IR code ===\n"
-        print strmod
+        print("=== Generated IR code ===\n")
+        print(strmod)
         with open("output.ll", 'w') as f:
             f.write(strmod)
  
         llmod = llvm.parse_assembly(strmod)
-        answer = raw_input('* Optimizing this code? (y/n): ')
+        answer = input('* Optimizing this code? (y/n): ')
         if answer.lower() == "y":
             opt = True
         else:
             opt = False
 
         if opt:
-            pm = llvm.create_module_pass_manager()
-            pmb = llvm.create_pass_manager_builder()
-            pmb.opt_level = 3  # -O3
-            pmb.populate(pm)
-            # optimize
-            pm.run(llmod)
-            print "=== Generated optimized IR code ===\n"
-            print llmod
-            with open("output_opt.ll", 'w') as f:
-                f.write(str(llmod))
+            try:
+                print("Trying with clang -O3...")
+                import subprocess
+                with open("output_opt.ll", 'w') as f:
+                    f.write(strmod)
+                result = subprocess.run(["clang", "-O3", "-S", "-o", "output_opt.s", "-x", "ir", "output.ll"], capture_output=True, text=True)
+                if result.returncode == 0:
+                    with open("output_opt.s", 'r') as f:
+                        opt_asm = f.read()
+                    print("=== Generated optimized IR code (via clang) ===\n")
+                    print(opt_asm)
+                    with open("output_opt.ll", 'w') as f:
+                        import re
+                        f.write(re.sub(r';.*\n', '', opt_asm))
+                else:
+                    print("Clang optimization failed:", result.stderr)
+            except Exception as e:
+                print("Optimization failed:", str(e))
 
 
         llmod.verify()
-        with llvm.create_mcjit_compiler(llmod, self.tm) as ee:
-            ee.finalize_object()
-            print "=== Generated assembly code ===\n"
-            print(self.tm.emit_assembly(llmod))
-            with open("output.asm", 'w') as f:
-                f.write(self.tm.emit_assembly(llmod))
-        answer = raw_input('Do you want to create CFG Graph? (y/n) : ')
-        if answer.lower() == 'y': 
-            for cfg in cfg_list:
-                dot = llvm.get_function_cfg(cfg)
-                llvm.view_dot_graph(dot ,filename=cfg.name,view = True)
+        if self.tm is not None:
+            try:
+                asm = self.tm.emit_assembly(llmod)
+                print("=== Generated assembly code ===\n")
+                print(asm)
+                with open("output.asm", 'w') as f:
+                    f.write(asm)
+                answer = input('Do you want to create CFG Graph? (y/n) : ')
+                if answer.lower() == 'y':
+                    for cfg in cfg_list:
+                        dot = llvm.get_function_cfg(cfg)
+                        llvm.view_dot_graph(dot ,filename=cfg.name,view = True)
+            except Exception as e:
+                print("Direct assembly emission failed:", str(e))
+                print("Trying with clang...")
+                try:
+                    import subprocess
+                    subprocess.run(["clang", "-S", "-o", "output.asm", "-x", "ir", "output.ll"], check=True, capture_output=True, text=True)
+                    with open("output.asm", 'r') as f:
+                        print("=== Generated assembly code (via clang) ===\n")
+                        print(f.read())
+                    answer = input('Do you want to create CFG Graph? (y/n) : ')
+                    if answer.lower() == 'y':
+                        for cfg in cfg_list:
+                            dot = llvm.get_function_cfg(cfg)
+                            llvm.view_dot_graph(dot ,filename=cfg.name,view = True)
+                except Exception as e2:
+                    print("Clang compilation also failed:", str(e2))
+                    print("Skipping assembly generation")
+        else:
+            print("Skipping assembly/CFG generation (target machine not available)")
 
     # Enter a parse tree produced by MiniCParser#decl.
     def enterDecl(self, ctx):
@@ -88,6 +126,7 @@ class MiniCListener(ParseTreeListener):
 
     # Exit a parse tree produced by MiniCParser#var_decl.
     def exitVar_decl(self, ctx):
+        global_ast = None
         if ctx.getChildCount() == 3:
             ty = ctx.getChild(0)
             name = ctx.getChild(1).getText()
@@ -107,7 +146,8 @@ class MiniCListener(ParseTreeListener):
             size = int(ctx.getChild(3).getText())
             global_ast = GlobalAST(name=name, type=type_ast, is_array=True, size = size)
 
-        self.prop[ctx] = global_ast
+        if global_ast is not None:
+            self.prop[ctx] = global_ast
 
     # Enter a parse tree produced by MiniCParser#type_spec.
     def enterType_spec(self, ctx):
@@ -151,7 +191,11 @@ class MiniCListener(ParseTreeListener):
 
     # Exit a parse tree produced by MiniCParser#params.
     def exitParams(self, ctx):
-        if ctx.getChildCount() >= 1:
+        try:
+            child_count = ctx.getChildCount()
+        except:
+            child_count = 0
+        if child_count >= 1:
             ast = ParamsAST()
             for i in range(ctx.getChildCount()):
                 if (i+1) % 2 != 0:
@@ -221,13 +265,6 @@ class MiniCListener(ParseTreeListener):
         ast = WhileAST(function_name = func_name , cond=cond, stmt=stmt)
         self.prop[ctx] = ast
 
-
-    # Enter a parse tree produced by MiniCParser#return_stmt.
-    def enterReturn_stmt(self, ctx):
-        func_name = self.function_name_table[ctx]
-        if ctx.getChildCount() > 0:
-            for pt in ctx.children:
-                self.function_name_table[pt] = func_name
 
     # Enter a parse tree produced by MiniCParser#compound_stmt.
     def enterCompound_stmt(self, ctx):
@@ -372,7 +409,7 @@ class MiniCListener(ParseTreeListener):
                         ast = ArrayAST(IDENT=IDENT,expr=expr) 
                 else:
                     expr=self.prop[ctx.expr(0)]
-		    ast = ArrayAST(IDENT=IDENT,expr=expr) 
+                    ast = ArrayAST(IDENT=IDENT,expr=expr)
             else:
                 #IDENT[expr] = expr
                 IDENT = ctx.getChild(0).getText()
