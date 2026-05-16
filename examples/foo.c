@@ -9,7 +9,7 @@ int main()
    int k[10];
    x = 5;
    k[x] = 9;
-   x = k[x]
+   x = k[x];
    y = foo(x);
    return y;
 }
