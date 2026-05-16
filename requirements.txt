@@ -1,0 +1,3 @@
+antlr4-python3-runtime==4.5
+llvmlite==0.47.0
+graphviz==0.21
