@@ -1,9 +1,0 @@
-digraph "CFG for 'fib' function" {
-	label="CFG for 'fib' function";
-
-	Node0x129013cc0 [shape=record,label="{fib:\l|  %n.1 = alloca i32, align 4\l  store i32 %n, ptr %n.1, align 4\l  %.4 = load i32, ptr %n.1, align 4\l  %.5 = icmp slt i32 %.4, 2\l  br i1 %.5, label %fib.if, label %fib.endif\l|{<s0>T|<s1>F}}"];
-	Node0x129013cc0:s0 -> Node0x129013d30;
-	Node0x129013cc0:s1 -> Node0x1290243a0;
-	Node0x129013d30 [shape=record,label="{fib.if:\l|  %.7 = load i32, ptr %n.1, align 4\l  ret i32 %.7\l}"];
-	Node0x1290243a0 [shape=record,label="{fib.endif:\l|  %.9 = load i32, ptr %n.1, align 4\l  %.10 = sub i32 %.9, 1\l  %.11 = call i32 @fib(i32 %.10)\l  %.12 = load i32, ptr %n.1, align 4\l  %.13 = sub i32 %.12, 2\l  %.14 = call i32 @fib(i32 %.13)\l  %.15 = add i32 %.11, %.14\l  ret i32 %.15\l}"];
-}

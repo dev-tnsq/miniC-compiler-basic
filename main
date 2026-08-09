@@ -1,5 +1,0 @@
-digraph "CFG for 'main' function" {
-	label="CFG for 'main' function";
-
-	Node0x1014a5830 [shape=record,label="{main:\l|  %k = alloca i32, align 4\l  store i32 10, ptr %k, align 4\l  %result = alloca i32, align 4\l  %.3 = load i32, ptr %k, align 4\l  %.4 = call i32 @fib(i32 %.3)\l  store i32 %.4, ptr %k, align 4\l  %.6 = load i32, ptr %k, align 4\l  ret i32 %.6\l}"];
-}

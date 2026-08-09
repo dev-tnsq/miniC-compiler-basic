@@ -1,546 +1,188 @@
-# 📚 COMPLETE COMPILER CODEBASE WALKTHROUGH
+# Complete Compiler Codebase Walkthrough
 
-## 🎯 HIGH-LEVEL FLOW
+A file-by-file guide to the C++/LLVM MiniC compiler. Read this top to bottom and you will
+understand what every file does, how the stages connect, and what happens when you run
+`minic examples/fibonacci.c`.
 
-```
-Your C Source Code (fibonacci.c)
-        ↓
-    [LEXER] → Tokens
-        ↓
-    [PARSER] → Parse Tree
-        ↓
-    [LISTENER] → AST + Symbol Table
-        ↓
-    [AST MODEL] → LLVM IR
-        ↓
-    [CLANG] → ARM64 Assembly
-        ↓
-    Native Code (Executable)
-```
-
----
-
-## 📂 FILE-BY-FILE BREAKDOWN
-
-### **1️⃣ ENTRY POINT: `compiler/cli.py`** (42 lines)
-
-**What it does:** Main program that orchestrates the entire compilation
-
-**File location:** `/Users/tanishqmaheshwari/code/MiniC-With-LLVM/compiler/cli.py`
-
-**Code flow:**
-
-```python
-# Step 1: Read the input C source file
-input_stream = FileStream(sys.argv[1])
-# If you run: python3 compiler/cli.py examples/fibonacci.c
-# This reads fibonacci.c and creates a stream of characters
-
-# Step 2: Create the LEXER
-lexer = MiniCLexer(input_stream)
-# MiniCLexer (generated from grammar) breaks characters into tokens
-
-# Step 3: Create TOKEN STREAM
-stream = CommonTokenStream(lexer)
-# Collects all tokens from lexer in a stream
-
-# Step 4: Create the PARSER
-parser = MiniCParser(stream)
-# Parser (generated from grammar) reads tokens and builds parse tree
-
-# Step 5: Get the PARSE TREE
-tree = parser.program()
-# "program" is the entry rule from grammar
-# This returns the root of the parse tree
-
-# Step 6: Create LISTENER and WALK the tree
-listener = MiniCListener()
-ParseTreeWalker().walk(listener, tree)
-# Walker visits every node in the tree
-# Listener performs semantic analysis and IR generation
-```
-
-**Input:** `examples/fibonacci.c` (raw C source text)  
-**Output:** `output.ll`, `output.asm`, `output_opt.ll` (LLVM IR and assembly files)
-
----
-
-### **2️⃣ LEXER: `compiler/lexer.py`** (173 lines)
-
-**What it does:** Converts source code characters into tokens
-
-**Generated from:** `grammar/language.g4`
-
-**Example transformation:**
+## High-Level Flow
 
 ```
-INPUT:  "int fib(int n) {"
-OUTPUT: 
-  Token(INT, "int")
-  Token(IDENT, "fib")
-  Token(LPAREN, "(")
-  Token(INT, "int")
-  Token(IDENT, "n")
-  Token(RPAREN, ")")
-  Token(LBRACE, "{")
+source text ──► Tokens ──► AST ──► validated AST ──► LLVM IR ──► optimized IR / ARM64
+                 Lexer        Parser     Semantic        CodeGen     PassBuilder /
+                                              Analyzer              TargetMachine
 ```
 
-**How it works:**
+Each arrow is a well-defined interface:
 
-```python
-# The lexer has "modes" that recognize patterns
-# These are defined in the grammar:
+- `Lexer::next()` → `Token` (`include/minic/Lexer.h`)
+- `Parser::parseProgram()` → `Program*` (`include/minic/Parser.h`)
+- `SemanticAnalyzer::analyze(Program*)` → `bool` + `Diagnostics` (`include/minic/SemanticAnalyzer.h`)
+- `CodeGen::run(Program*)` → `llvm::Module*` (`include/minic/CodeGen.h`)
+- `main.cpp` → optimized IR, `.s`, or `.o`
 
-VOID        : 'void';          # Matches keyword "void"
-INT         : 'int';           # Matches keyword "int"
-IF          : 'if';            # Matches keyword "if"
-ELSE        : 'else';          # Matches keyword "else"
-IDENT       : [a-zA-Z_][a-zA-Z0-9_]*;  # Matches identifiers: x, fib, result
-NUM         : [0-9]+;          # Matches numbers: 42, 0, 100
-PLUS        : '+';             # Matches +
-MINUS       : '-';             # Matches -
-...
-```
+## File-by-File Breakdown
 
-**Key concepts:**
+### 1. Entry Point: `src/main.cpp`
 
-- **Longest match:** `int` is INT (keyword), not ID (identifier)
-- **Skip whitespace:** Spaces, tabs, newlines are ignored
-- **Error handling:** Unrecognized characters cause lexer error
+The CLI driver. It:
 
-**Token types used:**
+1. Parses flags: `--tokens`, `--ast`, `--ir`, `--optir`, `--asm`, `--obj`, `--cfg`, `-o`.
+2. Reads the source file into a string.
+3. Runs the selected pipeline stages in order.
+4. For `--asm`/`--obj`, initializes the target, builds a `TargetMachine` for the host
+   triple, sets the module's data layout, and emits via `addPassesToEmitFile`.
+5. Prints a human-friendly status line (e.g. `minic: wrote assembly to 'fib.s'`).
 
-```
-Keywords: INT, VOID, IF, ELSE, WHILE, RETURN
-Operators: PLUS, MINUS, STAR, DIV, MOD, AND, OR, EQ, NEQ, LT, GT, ASSIGN
-Identifiers: IDENT (any variable/function name)
-Numbers: NUM (integer literals)
-Delimiters: LPAREN, RPAREN, LBRACE, RBRACE, SEMICOLON, COMMA
-```
+### 2. Lexer: `include/minic/Lexer.h` + `src/Lexer.cpp`
 
----
+A hand-written scanner. `Lexer` holds the source text and a read cursor; `next()` skips
+whitespace and `//`/`/* */` comments, then dispatches on the next character:
 
-### **3️⃣ PARSER: `compiler/parser.py`** (1645 lines)
+- letters/`_` → read an identifier, look it up in the keyword table (`if` → `KW_IF`, …)
+- digits → read a number literal (`0x` → hex, leading `0` → octal, else decimal)
+- `+`, `-`, `*`, `/`, `%`, `(`, `)`, `{`, `}`, `[`, `]`, `;`, `,`, `=`, `<`, `>`, `!`, `&&`, `||`, `==`, `!=`
+- anything else → a diagnostic `unexpected character '…' at line X, column Y`
 
-**What it does:** Validates syntax using grammar rules and builds parse tree
+Every `Token` carries `kind`, `lexeme`, `line`, `column` — locations matter all the way down
+to semantic errors.
 
-**Generated from:** `grammar/language.g4`
+### 3. Token Table: `include/minic/Token.h` + `src/Token.cpp`
 
-**Grammar rules (simplified):**
+Defines `enum class TokenKind` and `tokenKindName(kind)` — the string used by `--tokens`
+(e.g. `INT`, `IDENT`, `LITERAL`, `IF`, `RETURN`). The lexer and parser both include this
+header; it is the contract between stage 1 and stage 2.
 
-```
-program         : decl*;           # Program = zero or more declarations
-decl            : var_decl | fun_decl;
-fun_decl        : INT IDENT LPAREN params RPAREN LBRACE stmt* RBRACE;
-                                   # Function = type name (params) { statements }
-var_decl        : INT IDENT SEMICOLON;
-                                   # Variable = type name ;
-stmt            : expr SEMICOLON
-                | IF LPAREN expr RPAREN stmt ELSE stmt
-                | RETURN expr SEMICOLON;
-expr            : expr PLUS expr    # Binary operation
-                | expr MINUS expr
-                | NUM               # Number literal
-                | IDENT              # Variable reference
-                | IDENT LPAREN exprs RPAREN;  # Function call
-```
+### 4. AST: `include/minic/AST.h` + `src/AST.cpp`
 
-**Example parse tree for `int fib(int n) { if (n < 2) return n; }`:**
+An OOP class hierarchy:
 
 ```
-program
-  └── fun_decl
-      ├── INT (keyword)
-      ├── IDENT (fib)
-      ├── LPAREN
-      ├── params
-      │   └── INT IDENT (n)
-      ├── RPAREN
-      ├── LBRACE
-      ├── stmt
-      │   └── if_stmt
-      │       ├── IF
-      │       ├── LPAREN
-      │       ├── expr (n < 2)
-      │       ├── RPAREN
-      │       └── return_stmt
-      │           ├── RETURN
-      │           ├── expr (n)
-      │           └── SEMICOLON
-      └── RBRACE
+Node
+ ├── Program            (list of declarations)
+ ├── Decl
+ │    ├── FunctionDecl  (return type, name, params, body)
+ │    └── VarDecl       (global variable / array)
+ ├── Stmt
+ │    ├── CompoundStmt  ({ var_decl* stmt* })
+ │    ├── ExprStmt
+ │    ├── IfStmt        (cond, then, else?)
+ │    ├── WhileStmt
+ │    ├── ReturnStmt
+ │    ├── LocalDeclStmt (local variable / array declaration)
+ │    └── EmptyStmt
+ └── Expr
+      ├── LiteralExpr   (integer literal)
+      ├── IdentExpr     (variable read)
+      ├── AssignExpr    (x = …)
+      ├── BinaryExpr    (arith/logical/comparison)
+      ├── UnaryExpr     (-x, !x, ++x, --x)
+      ├── CallExpr      (name + args)
+      └── IndexExpr     (arr[i])
 ```
 
-**What happens if syntax is wrong:**
+`AST.cpp` implements `print()` for the `--ast` dump and helper predicates used by codegen
+(`isArrayType`, function signatures, etc.).
 
-```c
-int fib(int n {  // Missing closing paren
-```
+### 5. Parser: `include/minic/Parser.h` + `src/Parser.cpp`
 
-**Parser error:**
-```
-line 1:16: mismatched input '{' expecting ')'
-```
-
----
-
-### **4️⃣ LISTENER: `compiler/listener.py`** (407 lines)
-
-**What it does:** Walks the parse tree and performs semantic analysis + LLVM IR generation
-
-**File location:** `/Users/tanishqmaheshwari/code/MiniC-With-LLVM/compiler/listener.py`
-
-**Key methods:**
-
-#### **A) `exitProgram()` - Main entry for code generation**
-
-```python
-def exitProgram(self, ctx):
-    # This is called when parser finishes the "program" rule
-    # All declarations have been processed by this point
-    
-    # 1. Create LLVM module
-    self.llvm_module = ir.Module(name="")
-    self.llvm_module.triple = "arm64-apple-darwin23.5.0"
-    
-    # 2. Generate IR for each function
-    # (Functions were already collected by exitFunDecl)
-    for func in function_set:
-        func.codeGenerate(self.llvm_module)
-    
-    # 3. Print LLVM IR
-    print("=== Generated IR code ===")
-    print(str(self.llvm_module))
-    
-    # 4. Save to file
-    with open('output.ll', 'w') as f:
-        f.write(str(self.llvm_module))
-    
-    # 5. Optimize with Clang (optional)
-    if optimize:
-        subprocess.run(['clang', '-O3', 'output.ll', '-o', 'output_opt.ll'])
-    
-    # 6. Generate assembly
-    # Uses llvmlite's binding to compile LLVM IR to ARM64
-```
-
-#### **B) `exitFunDecl()` - Process function declarations**
-
-```python
-def exitFunDecl(self, ctx):
-    # This is called when parser exits a function declaration rule
-    # e.g., "int fib(int n) { ... }"
-    
-    # 1. Extract function name
-    func_name = ctx.IDENT().getText()  # Get "fib"
-    
-    # 2. Get parameter types
-    param_types = []
-    for param in ctx.params().param():
-        param_types.append(ir.IntType(32))  # All params are int
-    
-    # 3. Get return type
-    return_type = ir.IntType(32)  # int returns i32
-    
-    # 4. Create function object
-    func_type = ir.FunctionType(return_type, param_types)
-    func = ir.Function(self.llvm_module, func_type, name=func_name)
-    
-    # 5. Store for later code generation
-    function_set.append(func)
-```
-
-#### **C) `exitVarDecl()` - Process variable declarations**
-
-```python
-def exitVarDecl(self, ctx):
-    # Called when parsing: "int x = 5;"
-    
-    var_name = ctx.IDENT().getText()  # Get "x"
-    
-    # 1. Check if array declaration
-    if ctx.NUM():
-        array_size = int(ctx.NUM().getText())
-        var_type = ir.ArrayType(ir.IntType(32), array_size)
-    else:
-        var_type = ir.IntType(32)
-    
-    # 2. Add to symbol table
-    symbol_table[var_name] = {
-        'type': var_type,
-        'scope': 'local' or 'global',
-        'llvm_value': None
-    }
-```
-
-#### **D) `exitExpr()` - Process expressions (THE HARD PART)**
-
-```python
-def exitExpr(self, ctx):
-    # This handles:
-    # - Binary operations: a + b, x < 2
-    # - Unary operations: -x, !flag
-    # - Function calls: fib(n-1)
-    # - Array access: k[5]
-    # - Variables: x, result
-    # - Numbers: 42
-    
-    # Example: n < 2
-    if ctx.LT():
-        left = self.visit(ctx.expr(0))      # Visit left: n
-        right = self.visit(ctx.expr(1))     # Visit right: 2
-        return self.builder.icmp_signed('<', left, right)
-        # Generates LLVM: icmp slt i32 <n>, 2
-    
-    # Example: fib(n-1)
-    if ctx.LPAREN() and ctx.IDENT():
-        func_name = ctx.IDENT().getText()   # Get "fib"
-        args = [...]                        # Process arguments
-        func = module.declare_intrinsic(func_name)
-        return self.builder.call(func, args)
-        # Generates LLVM: call i32 @fib(i32 <arg>)
-```
-
-**Symbol table management:**
-
-```python
-# When entering a function
-symbol_table = {
-    'n': {'type': i32, 'llvm_var': %n.1},
-    'k': {'type': i32, 'llvm_var': %k.2}
-}
-
-# When entering a new scope (if block)
-symbol_table = new_scope()
-
-# When exiting scope
-symbol_table = parent_scope()
-```
-
----
-
-### **5️⃣ AST MODEL: `compiler/ast_model.py`** (373 lines)
-
-**What it does:** Defines AST node classes and their code generation methods
-
-**File location:** `/Users/tanishqmaheshwari/code/MiniC-With-LLVM/compiler/ast_model.py`
-
-**AST Classes:**
-
-```python
-class MiniCBaseAST:
-    """Base class for all AST nodes"""
-    def codeGenerate(self, module):
-        pass  # Override in subclasses
-
-class GlobalAST(MiniCBaseAST):
-    """Global variable declaration: int x = 5;"""
-    def codeGenerate(self, module):
-        # Create global variable in LLVM
-        var = ir.GlobalVariable(module, ir.IntType(32), name=self.name)
-        var.initializer = ir.Constant(ir.IntType(32), self.init_value)
-
-class LocalDeclAST(MiniCBaseAST):
-    """Local variable: int x;"""
-    def codeGenerate(self, builder):
-        # Allocate on stack: %x = alloca i32
-        return builder.alloca(ir.IntType(32), name=self.name)
-
-class FunctionAST(MiniCBaseAST):
-    """Function definition"""
-    def codeGenerate(self, module):
-        # Create function in LLVM
-        func_type = ir.FunctionType(self.return_type, self.param_types)
-        func = ir.Function(module, func_type, name=self.name)
-        
-        # Create entry block
-        block = func.append_basic_block(name="entry")
-        builder = ir.IRBuilder(block)
-        
-        # Generate code for body
-        for stmt in self.body:
-            stmt.codeGenerate(builder)
-        
-        return func
-
-class ReturnAST(MiniCBaseAST):
-    """Return statement: return x;"""
-    def codeGenerate(self, builder):
-        value = self.expr.codeGenerate(builder)
-        builder.ret(value)  # Generates: ret i32 <value>
-
-class BinaryAST(MiniCBaseAST):
-    """Binary operation: a + b, x < 2"""
-    def codeGenerate(self, builder):
-        left = self.left.codeGenerate(builder)
-        right = self.right.codeGenerate(builder)
-        
-        if self.op == '+':
-            return builder.add(left, right)  # add i32 <left>, <right>
-        elif self.op == '<':
-            return builder.icmp_signed('<', left, right)  # icmp slt
-        # ... etc
-
-class FunctionCallAST(MiniCBaseAST):
-    """Function call: fib(n-1)"""
-    def codeGenerate(self, builder):
-        # Get function from module
-        func = builder.module.declare_intrinsic(self.name)
-        
-        # Evaluate arguments
-        args = [arg.codeGenerate(builder) for arg in self.args]
-        
-        # Generate call
-        return builder.call(func, args)  # call i32 @fib(i32 <arg>)
-
-class ArrayAccessAST(MiniCBaseAST):
-    """Array access: k[5]"""
-    def codeGenerate(self, builder):
-        # Get array pointer
-        array_ptr = symbol_table[self.array_name]['llvm_var']
-        
-        # Calculate index
-        index = self.index.codeGenerate(builder)
-        
-        # Get element pointer
-        elem_ptr = builder.gep(array_ptr, [index])
-        
-        # Load from pointer
-        return builder.load(elem_ptr)  # getelementptr + load
-```
-
-**Code generation flow:**
+Recursive descent, one method per grammar rule:
 
 ```
-AST Node (e.g., BinaryAST for "n + 1")
-    ↓
-codeGenerate(builder) called
-    ↓
-1. Generate code for left child (n)
-2. Generate code for right child (1)
-3. Generate operation (add)
-    ↓
-Returns LLVM Value (%result.X)
+parseProgram()      → decl*
+parseDeclaration()  → int|void IDENT ( '(' params ')' block | '[' NUM ']' ';' | '=' … | ';' )
+parseStatement()    → block | if | while | return | expr ';'
+parseExpression()   → precedence climbing over binary operators
+parseUnary()        → '-' | '!' | '++' | '--' | primary
+parsePrimary()      → literal | ident ('(' args ')')? | ident '[' expr ']' | '(' expr ')'
 ```
 
----
+Precedence climbing gives `+`/`-` lower binding than `*`/`/`/`%`, comparisons below that,
+and `&&`/`||` lowest, matching C. The parser also enforces the prefix-only `++`/`--` rule
+(per the language grammar) — `x++` is a syntax error.
 
-### **6️⃣ GRAMMAR: `grammar/language.g4`** (102 lines)
+On error, the parser records a diagnostic with the offending token's location and bails
+out with `nullptr`; `main.cpp` reports it and exits non-zero instead of crashing.
 
-**What it does:** Defines the syntax rules for your C-subset language
+### 6. Semantic Analyzer: `include/minic/SemanticAnalyzer.h` + `src/SemanticAnalyzer.cpp`
 
-**File location:** `/Users/tanishqmaheshwari/code/MiniC-With-LLVM/grammar/language.g4`
+Two passes over the AST:
 
-**Grammar structure:**
+**Pass A — function collection.** Iterate `Program::functions`, record each name → arity.
+Duplicate function names are flagged here.
 
-```antlr
-// Entry rule - top level program
-program         : decl*;
+**Pass B — body walk.** Maintain a stack of scopes, each a `std::unordered_map<string, Symbol>`
+where `Symbol` carries kind (param/local/global), type (`int`/`void`/array), and size.
+Checks performed:
 
-// Declaration = function or variable
-decl            : var_decl | fun_decl;
+| Check | Fixture |
+|-------|---------|
+| variable used before declaration / undefined | `error_undefined.c` |
+| wrong argument count at call site | `error_argcount.c` |
+| `void` used for a variable | `error_voidvar.c` |
+| duplicate identifier in a scope | `error_duplicate.c` |
+| indexing a non-array (scalar) | `error_index_scalar.c` |
+| call to an undeclared function | `error_call_undefined.c` |
+| syntax errors (parser-level) | `error_syntax.c` |
 
-// Variable declaration
-var_decl        : type_spec IDENT ';'                      // int x;
-                | type_spec IDENT '[' NUM ']' ';'          // int arr[10];
-                | type_spec IDENT '=' NUM ';'              // int x = 5;
-                ;
+`analyze()` appends to `Diagnostics`; `main.cpp` prints them with `file:line:col` context and
+exits before codegen if any were found.
 
-// Function declaration and definition
-fun_decl        : type_spec IDENT '(' params ')' compound_stmt;
-                // int fib(int n) { ... }
+### 7. CodeGen: `include/minic/CodeGen.h` + `src/CodeGen.cpp`
 
-// Function parameters
-params          : param (',' param)* | VOID;
-                // (int n, int m) or (void)
+`CodeGen::run(Program*)`:
 
-// Statements
-stmt            : expr_stmt                                // x = 5;
-                | compound_stmt                            // { ... }
-                | if_stmt                                  // if (x < 2) ...
-                | return_stmt                              // return x;
-                | while_stmt                               // while (x > 0) ...
-                ;
+1. Create `llvm::Module`, set its name and target triple.
+2. For each function, declare `FunctionType` + `Function` first (so recursive calls resolve).
+3. For each function body, create the entry block and an `IRBuilder`:
+   - params → `alloca` + `store`
+   - locals → `alloca`
+   - global arrays → zero-initialized `llvm::ArrayType` globals (`[N x i32]`); local
+     arrays → entry-block allocas
+   - `BinaryExpr` → `add/sub/mul/sdiv/srem` (+ `&&`/`||`/`==`/… → `and/or/icmp` + `zext`)
+   - `IfStmt`/`WhileStmt` → blocks `then`/`else`/`ifend`/`loop`/`done` + `br`
+   - `IndexExpr` → `getelementptr` + `load`
+   - `CallExpr` → `call`
+   - `ReturnStmt` → `ret` (with `i32` or no operand)
+4. After the last statement, append a default terminator (`ret`/`unreachable`) so every
+   block is terminated — a correctness requirement of the LLVM verifier.
 
-compound_stmt   : '{' var_decl* stmt* '}';
+### 8. Diagnostics: `include/minic/Diagnostics.h`
 
-if_stmt         : IF '(' expr ')' stmt (ELSE stmt)?;
-
-return_stmt     : RETURN expr ';';
-
-while_stmt      : WHILE '(' expr ')' stmt;
-
-// Expressions (with operator precedence)
-expr            : expr binop expr          // Binary: a + b
-                | unop expr                 // Unary: -x
-                | expr '[' expr ']'         // Array access: arr[5]
-                | IDENT '(' exprs ')'       // Function call: fib(n)
-                | '(' expr ')'              // Grouping: (a + b)
-                | IDENT                     // Variable: x
-                | NUM                       // Number: 42
-                ;
-
-// Tokens (lexer rules)
-VOID            : 'void';
-INT             : 'int';
-IF              : 'if';
-ELSE            : 'else';
-WHILE           : 'while';
-RETURN          : 'return';
-IDENT           : [a-zA-Z_][a-zA-Z0-9_]*;
-NUM             : [0-9]+;
-WS              : [ \t\n]+ -> skip;
-```
-
-**How parser uses this:**
+A templated `printAll(Stream&)` that renders errors as
 
 ```
-Input: "int fib(int n) { if (n < 2) return n; }"
-
-Parser tries to match "program" rule:
-  program → decl*
-  Looking for decl...
-  
-  Tries var_decl: No, this starts with "int" but has "(" not ";"
-  Tries fun_decl: Yes! Matches!
-    type_spec → INT ✓
-    IDENT → fib ✓
-    '(' → ( ✓
-    params → param
-      type_spec → INT ✓
-      IDENT → n ✓
-    ')' → ) ✓
-    compound_stmt → {
-      stmt → if_stmt
-        IF → if ✓
-        '(' → ( ✓
-        expr → n < 2
-          expr binop expr
-            IDENT → n ✓
-            LT → < ✓
-            NUM → 2 ✓
-        ')' → ) ✓
-        return_stmt
-          RETURN → return ✓
-          expr → n
-            IDENT → n ✓
-          ';' → ; ✓
-    '}' → } ✓
+file:3:9: error: use of undeclared variable 'n'
 ```
 
----
+and works with both `std::ostream` and LLVM `raw_fd_ostream`, so the same diagnostics are
+usable by `minic` and `cfgviz`.
 
-## 🔄 COMPLETE FLOW EXAMPLE: fibonacci.c
+### 9. CFG Dump + `tools/cfgviz.cpp`
 
-Let's trace what happens when you run:
-```bash
-python3 compiler/cli.py examples/fibonacci.c
+`CfgDump` walks a `llvm::Function` using the LLVM CFG iterator API and writes Graphviz DOT:
+
+```
+digraph CFG { "entry" -> "then" -> "ifend"; "entry" -> "else" -> "ifend"; }
 ```
 
-### **INPUT FILE: examples/fibonacci.c**
+`cfgviz` reads a module (`.o`, `.ll`, or `.s`), and emits `cfg.dot` for the requested
+functions — handy for `dot -Tpdf cfg.dot -o cfg.pdf`.
+
+### 10. Build System: `CMakeLists.txt`
+
+- Locates LLVM via `find_package(LLVM REQUIRED CONFIG PATHS ${LLVM_DIR})` (LLVM 22 is
+  keg-only on Homebrew, so the path is passed with `-DLLVM_DIR=`).
+- Builds `minic_core` (the compiler stages), links the LLVM imported target.
+- Builds `minic` and `cfgviz`, each linking `minic_core`.
+- `enable_testing()` + `tests/CMakeLists.txt` registers `ctest` → `run_tests.sh`.
+
+## Complete Flow Example: `examples/fibonacci.c`
+
+### Input File
+
 ```c
 int fib(int n) {
-  if (n < 2)
-     return n;
+  if (n < 2) return n;
   return fib(n-1) + fib(n-2);
 }
 
@@ -552,455 +194,146 @@ int main() {
 }
 ```
 
----
-
-### **PHASE 1: LEXING (lexer.py)**
-
-**Input:** Raw text characters  
-**Process:** Character-by-character analysis
+### Phase 1: Lexing
 
 ```
-File content as characters:
-'i' 'n' 't' ' ' 'f' 'i' 'b' '(' ...
-
-Lexer reads and recognizes:
-'i' 'n' 't'     → Token(INT, "int")
-' '             → Skip (whitespace)
-'f' 'i' 'b'     → Token(IDENT, "fib")
-'('             → Token(LPAREN, "(")
-'i' 'n' 't'     → Token(INT, "int")
-' '             → Skip
-'n'             → Token(IDENT, "n")
-')'             → Token(RPAREN, ")")
-'{'             → Token(LBRACE, "{")
-'i' 'f'         → Token(IF, "if")
-'('             → Token(LPAREN, "(")
-'n'             → Token(IDENT, "n")
-'<'             → Token(LT, "<")
-'2'             → Token(NUM, "2")
-...
+INT 'int' (1:1)    IDENT 'fib' (1:5)    '(' (1:8)    INT (1:9)   IDENT 'n' (1:13)
+')' (1:14)         '{' (2:1)            IF (3:3)     '(' (3:6)   IDENT 'n' (3:7)
+'<' (3:9)          LITERAL '2' (3:11)   ')' (3:12)   RETURN (4:6) IDENT 'n' (4:13)
+';' (4:14)         RETURN (5:3)         IDENT 'fib' (5:10) …
 ```
 
-**Output: Token Stream**
-```
-[INT, IDENT(fib), LPAREN, INT, IDENT(n), RPAREN, LBRACE, 
- IF, LPAREN, IDENT(n), LT, NUM(2), RPAREN, RETURN, IDENT(n), SEMICOLON, 
- RETURN, IDENT(fib), LPAREN, IDENT(n), MINUS, NUM(1), RPAREN, ...]
-```
-
----
-
-### **PHASE 2: PARSING (parser.py)**
-
-**Input:** Token stream from lexer  
-**Process:** Match tokens against grammar rules
+### Phase 2: Parsing (AST)
 
 ```
-Tokens: INT IDENT(fib) LPAREN INT IDENT(n) RPAREN LBRACE IF ...
-
-Parser rule: program → decl*
-  Try decl:
-    Try var_decl: No (doesn't match pattern)
-    Try fun_decl: Yes!
-      type_spec → INT ✓
-      IDENT → fib ✓
-      LPAREN → ( ✓
-      params → INT IDENT(n) ✓
-      RPAREN → ) ✓
-      compound_stmt → LBRACE ... RBRACE ✓
+Program
+  FunctionDecl(int fib(int n))
+    CompoundStmt
+      IfStmt
+        BinaryExpr(<) { IdentExpr(n), LiteralExpr(2) }
+        then: ReturnStmt { IdentExpr(n) }
+      ReturnStmt
+        BinaryExpr(+)
+          CallExpr(fib) { BinaryExpr(-) { IdentExpr(n), LiteralExpr(1) } }
+          CallExpr(fib) { BinaryExpr(-) { IdentExpr(n), LiteralExpr(2) } }
+  FunctionDecl(int main())
+    CompoundStmt
+      LocalDeclStmt(int k)
+      ExprStmt { AssignExpr(k) = LiteralExpr(10) }
+      ExprStmt { AssignExpr(k) = CallExpr(fib) { IdentExpr(k) } }
+      ReturnStmt { IdentExpr(k) }
 ```
 
-**Output: Parse Tree**
-```
-program
-└── fun_decl "fib"
-    ├── type: INT
-    ├── params: [INT n]
-    └── body: compound_stmt
-        ├── if_stmt
-        │   ├── condition: expr (n < 2)
-        │   └── then_stmt: return_stmt (n)
-        └── return_stmt (fib(n-1) + fib(n-2))
-```
+### Phase 3: Semantic Analysis
 
----
+Pass A registers `fib/1` and `main/0`. Pass B walks the bodies: `n` and `k` resolve to
+local symbols; both calls to `fib` pass exactly 1 argument; `k = fib(k)` is a valid int
+assignment. Result: **0 errors**.
 
-### **PHASE 3: SEMANTIC ANALYSIS (listener.py)**
-
-**Input:** Parse tree from parser  
-**Process:** Walk tree and build symbol table, type check
-
-```
-Visit program node:
-  enterProgram()
-
-Visit fun_decl node (fib):
-  exitFunDecl():
-    - Extract name: "fib"
-    - Extract params: [int n]
-    - Create function: define i32 @fib(i32 %n)
-    - Add to function_set
-
-Visit compound_stmt node:
-  enterCompound_stmt():
-    - Create new scope in symbol_table
-
-  Visit if_stmt node:
-    exitExpr() for condition (n < 2):
-      - Look up "n" in symbol_table → found
-      - Get value of n
-      - Load constant 2
-      - Generate: icmp slt i32 %n.loaded, 2
-      - Creates new basic block: fib.if, fib.endif
-
-  exitIf_stmt():
-    - branch on condition to two blocks
-
-  Visit return_stmt in if block:
-    exitReturn_stmt():
-      - Look up "n" → found
-      - Generate: ret i32 %n
-
-  Visit return_stmt for recursion:
-    exitExpr() for (fib(n-1) + fib(n-2)):
-      - Look up "fib" → found (function)
-      - Evaluate n-1: Load n, subtract 1
-      - Call fib with n-1: call i32 @fib(i32 %)
-      - Evaluate n-2: Load n, subtract 2
-      - Call fib with n-2: call i32 @fib(i32 %)
-      - Add results: add i32 result1, result2
-      - Generate: ret i32 %result
-
-    exitCompound_stmt():
-      - Exit scope
-
-Visit fun_decl node (main):
-  Similar process...
-```
-
-**Symbol Table at each point:**
-
-```
-Start of fib:
-{
-  'fib': {'type': function, 'params': [i32], 'return': i32},
-  'main': {'type': function, 'params': [], 'return': i32}
-}
-
-Inside fib:
-{
-  'n': {'type': i32, 'llvm_var': %n.1, 'scope': local}
-}
-
-Inside main:
-{
-  'k': {'type': i32, 'llvm_var': %k.1, 'scope': local},
-  'result': {'type': i32, 'llvm_var': %result.2, 'scope': local}
-}
-```
-
----
-
-### **PHASE 4: LLVM IR GENERATION (listener.py + ast_model.py)**
-
-**Input:** Symbol table and semantic information  
-**Process:** Generate LLVM IR instructions
-
-```python
-# For each function in function_set:
-for func in [fib_ast, main_ast]:
-    func.codeGenerate(module)
-    
-# FunctionAST.codeGenerate():
-#   Create function signature: define i32 @fib(i32 %n)
-#   Create entry block: fib:
-#   Create IR builder
-#   For each statement:
-#     stmt.codeGenerate(builder)
-
-# For variable declaration: int n (in params)
-#   %n.1 = alloca i32           # Allocate space
-#   store i32 %n, i32* %n.1     # Store parameter
-
-# For if condition: n < 2
-#   %".4" = load i32, i32* %n.1       # Load n
-#   %".5" = icmp slt i32 %".4", 2     # Compare
-#   br i1 %".5", label %"fib.if", label %"fib.endif"
-
-# For return in if block: return n
-# fib.if:
-#   %".7" = load i32, i32* %n.1       # Load n
-#   ret i32 %".7"                      # Return
-
-# For recursive calls: fib(n-1) + fib(n-2)
-# fib.endif:
-#   %".9" = load i32, i32* %n.1           # Load n
-#   %".10" = sub i32 %".9", 1             # n - 1
-#   %".11" = call i32 @fib(i32 %".10")    # Call fib(n-1)
-#   
-#   %".12" = load i32, i32* %n.1          # Load n again
-#   %".13" = sub i32 %".12", 2            # n - 2
-#   %".14" = call i32 @fib(i32 %".13")    # Call fib(n-2)
-#   
-#   %".15" = add i32 %".11", %".14"       # Add results
-#   ret i32 %".15"                        # Return sum
-```
-
-**Output: LLVM IR (output.ll)**
+### Phase 4: LLVM IR Generation
 
 ```llvm
-; ModuleID = ""
-target triple = "arm64-apple-darwin23.5.0"
-target datalayout = ""
-
-define i32 @"fib"(i32 %"n") {
-fib:
-  %"n.1" = alloca i32
-  store i32 %"n", i32* %"n.1"
-  %".4" = load i32, i32* %"n.1"
-  %".5" = icmp slt i32 %".4", 2
-  br i1 %".5", label %"fib.if", label %"fib.endif"
-fib.if:
-  %".7" = load i32, i32* %"n.1"
-  ret i32 %".7"
-fib.endif:
-  %".9" = load i32, i32* %"n.1"
-  %".10" = sub i32 %".9", 1
-  %".11" = call i32 @"fib"(i32 %".10")
-  %".12" = load i32, i32* %"n.1"
-  %".13" = sub i32 %".12", 2
-  %".14" = call i32 @"fib"(i32 %".13")
-  %".15" = add i32 %".11", %".14"
-  ret i32 %".15"
-}
-
-define i32 @"main"() {
-main:
-  %"k" = alloca i32
-  store i32 10, i32* %"k"
-  %"result" = alloca i32
-  %".3" = load i32, i32* %"k"
-  %".4" = call i32 @"fib"(i32 %".3")
-  store i32 %".4", i32* %"k"
-  %".6" = load i32, i32* %"k"
-  ret i32 %".6"
+define i32 @fib(i32 %n) {
+entry:
+  %n1 = alloca i32, align 4
+  store i32 %n, ptr %n1, align 4
+  %0 = load i32, ptr %n1, align 4
+  %1 = icmp slt i32 %0, 2
+  %2 = zext i1 %1 to i32
+  %3 = icmp ne i32 %2, 0
+  br i1 %3, label %then, label %else
+then:
+  %4 = load i32, ptr %n1, align 4
+  ret i32 %4
+else:
+  br label %ifend
+ifend:
+  %5  = load i32, ptr %n1, align 4
+  %6  = sub i32 %5, 1
+  %7  = call i32 @fib(i32 %6)
+  %8  = load i32, ptr %n1, align 4
+  %9  = sub i32 %8, 2
+  %10 = call i32 @fib(i32 %9)
+  %11 = add i32 %7, %10
+  ret i32 %11
 }
 ```
 
----
+### Phase 5: Optimization (O2)
 
-### **PHASE 5: OPTIMIZATION (listener.py)**
+The `PassBuilder` O2 pipeline turns the recursion into an iterative loop and rewrites the
+exit path into a `phi`-based return:
 
-**Input:** LLVM IR  
-**Process:** Apply Clang -O3 optimizations
-
-```bash
-clang -O3 output.ll -o output_opt.ll
-```
-
-**Optimizations applied:**
-
-1. **Dead Store Elimination:** Remove redundant stores
-2. **Constant Folding:** Evaluate constants at compile-time
-3. **Loop Invariant Code Motion:** Move invariants outside loops
-4. **Tail Call Optimization:** Turn recursive calls into jumps
-5. **Register Allocation:** Use fewer registers
-
-**Before optimization (32 lines):**
 ```llvm
-define i32 @fib(i32 %n) {
-  ...lots of load/store operations...
+define i32 @fib(i32 %n) local_unnamed_addr #0 {
+entry:
+  %0 = icmp slt i32 %n, 2
+  br i1 %0, label %common.ret, label %ifend
+common.ret:
+  %accumulator.ret.tr = add i32 %n.tr.lcssa, %accumulator.tr.lcssa
+  ret i32 %accumulator.ret.tr
+ifend:
+  %1  = add nsw i32 %n.tr6, -1
+  %2  = tail call i32 @fib(i32 %1)
+  %3  = add nsw i32 %n.tr6, -2
+  %4  = add i32 %2, %accumulator.tr5
+  %5  = icmp samesign ult i32 %n.tr6, 4
+  br i1 %5, label %common.ret, label %ifend
 }
 ```
 
-**After optimization (16 lines):**
-```asm
-define i32 @fib(i32 %n) {
-  cmp w0, #2
-  b.ge loop
-  mov w0, w0          ; Return n directly
-  ret
-loop:
-  ; Optimized recursive case
-  sub w0, w0, #1
-  bl _fib
-  ; ... more optimized code ...
-}
-```
-
----
-
-### **PHASE 6: CODE GENERATION (listener.py)**
-
-**Input:** Optimized LLVM IR  
-**Process:** Compile to ARM64 native assembly using Clang
-
-```bash
-# Clang compiles LLVM IR to native code
-clang output.ll -o output.asm
-```
-
-**Output: ARM64 Assembly (output.asm)**
+### Phase 6: Code Generation (ARM64)
 
 ```asm
-        .section        __TEXT,__text,regular,pure_instructions
-        .build_version macos, 14, 0
-        
-        .globl  _fib
-        .p2align        2
 _fib:
-        .cfi_startproc
-        sub     sp, sp, #32             ; Allocate 32 bytes on stack
-        stp     x29, x30, [sp, #16]     ; Save frame pointer and link register
-        
-        str     w0, [sp, #12]           ; Store parameter n at sp+12
-        ldr     w8, [sp, #12]           ; Load n into w8
-        subs    w8, w8, #2              ; Subtract 2, set flags
-        cset    w8, ge                  ; If >= 0, w8 = 1 else 0
-        tbnz    w8, #0, LBB0_2          ; Test bit and branch if non-zero
-        
-        b       LBB0_1                  ; Unconditional branch to base case
-        
-LBB0_1:                                 ; Base case: n < 2
-        ldr     w0, [sp, #12]           ; Load n into return register w0
-        ldp     x29, x30, [sp, #16]     ; Restore frame pointer
-        add     sp, sp, #32             ; Deallocate stack
-        ret                             ; Return
-        
-LBB0_2:                                 ; Recursive case: n >= 2
-        ldr     w8, [sp, #12]           ; Load n
-        subs    w0, w8, #1              ; w0 = n - 1 (argument to fib)
-        bl      _fib                    ; Call fib(n-1)
-        str     w0, [sp, #8]            ; Save result
-        
-        ldr     w8, [sp, #12]           ; Load n again
-        subs    w0, w8, #2              ; w0 = n - 2 (argument to fib)
-        bl      _fib                    ; Call fib(n-2)
-        mov     x8, x0                  ; Save result in x8
-        
-        ldr     w0, [sp, #8]            ; Load first result
-        add     w0, w0, w8              ; Add results: w0 = result1 + result2
-        
-        ldp     x29, x30, [sp, #16]     ; Restore frame pointer
-        add     sp, sp, #32             ; Deallocate stack
-        ret                             ; Return
-        .cfi_endproc
-        
-        .globl  _main
-        .p2align        2
+	stp	x20, x19, [sp, #-32]!
+	stp	x29, x30, [sp, #16]
+	cmp	w0, #2
+	b.ge	LBB0_2
+	mov	w19, #0
+	b	LBB0_4
+LBB0_3:
+	mov	x20, x0
+	sub	w0, w0, #1
+	bl	_fib
+	sub	w0, w20, #2
+	add	w19, w8, w19
+	cmp	w20, #4
+	b.hs	LBB0_3
+LBB0_4:
+	add	w0, w0, w19
+	ldp	x29, x30, [sp, #16]
+	ldp	x20, x19, [sp], #32
+	ret
+
 _main:
-        .cfi_startproc
-        sub     sp, sp, #32             ; Allocate stack
-        stp     x29, x30, [sp, #16]
-        
-        mov     w8, #10                 ; w8 = 10
-        str     w8, [sp, #12]           ; k = 10
-        
-        ldr     w0, [sp, #12]           ; Load k into w0 (argument)
-        bl      _fib                    ; Call fib(k)
-        str     w0, [sp, #12]           ; k = result
-        
-        ldr     w0, [sp, #12]           ; Load k into return register
-        ldp     x29, x30, [sp, #16]
-        add     sp, sp, #32
-        ret
-        .cfi_endproc
-        
-        .subsections_via_symbols
+	mov	w0, #10
+	b	_fib
 ```
 
-**ARM64 Register meaning:**
+Note `_main` gets optimized to `mov w0, #10; b _fib` — the callee's return value *is* the
+program's exit status, so 55 is the exit code.
+
+## How They All Connect
 
 ```
-w0-w7      : Argument/return registers (32-bit)
-x0-x7      : Argument/return registers (64-bit)
-x29        : Frame pointer
-x30        : Link register (return address)
-sp         : Stack pointer
+minic --obj -o fib.o examples/fibonacci.c
+   │
+   ├─ Lexer::next()            ← Token stream (57 tokens)
+   ├─ Parser::parseProgram()   ← Program*
+   ├─ SemanticAnalyzer::analyze()  ← 0 errors
+   ├─ CodeGen::run()           ← llvm::Module
+   ├─ PassBuilder O2           ← optimized module
+   └─ TargetMachine            ← fib.o  (Mach-O, arm64)
+clang fib.o -o fib && ./fib   → exit 55
 ```
 
----
+## Key Takeaways
 
-## 🎯 HOW THEY ALL CONNECT
-
-```
-CLI
- ├── Calls: Lexer
- │   ├── Input: File path
- │   ├── Output: Token stream
- │   └── Used by: Parser
- │
- ├── Calls: Parser
- │   ├── Input: Token stream
- │   ├── Uses: Grammar rules
- │   ├── Output: Parse tree
- │   └── Used by: Listener
- │
- ├── Calls: Listener (ParseTreeWalker.walk)
- │   ├── Input: Parse tree
- │   ├── Creates: Symbol table
- │   ├── Calls: AST.codeGenerate() for each node
- │   ├── Output: LLVM IR module
- │   └── Saves: output.ll
- │
- ├── Calls: Clang optimizer
- │   ├── Input: output.ll
- │   ├── Process: -O3 optimization
- │   └── Output: Optimized assembly
- │
- └── Calls: Clang code generator
-     ├── Input: Optimized assembly / LLVM IR
-     ├── Process: ARM64 compilation
-     └── Output: output.asm (native code)
-```
-
----
-
-## 💾 DATA FLOW SUMMARY
-
-```
-fibonacci.c (raw text)
-    ↓ [Lexer]
-Token Stream [INT, IDENT(fib), LPAREN, ...]
-    ↓ [Parser]
-Parse Tree (concrete syntax tree)
-    ↓ [Listener]
-Symbol Table {fib: func, n: i32, ...}
-    ↓ [AST CodeGen]
-LLVM IR (intermediate representation)
-    ↓ [Clang -O3]
-Optimized Assembly (ARM64)
-    ↓ [Clang backend]
-Native Code (executable on M2 Mac)
-```
-
----
-
-## 🔑 KEY TAKEAWAYS
-
-### **Each component has one job:**
-
-| Component | Input | Job | Output |
-|-----------|-------|-----|--------|
-| Lexer | Chars | Tokenize | Tokens |
-| Parser | Tokens | Validate syntax | Parse tree |
-| Listener | Parse tree | Semantic analysis | Symbol table + IR |
-| AST | Nodes | Code generation | LLVM IR |
-| Clang | LLVM IR | Optimize & compile | Native assembly |
-
-### **Information flows one direction:**
-
-```
-Lexer → Parser → Listener → AST → Clang → Assembly
-```
-
-Each stage processes the output of the previous stage.
-
-### **No backtracking:**
-
-If an error is found, compilation stops:
-- Lexer error → Parser never runs
-- Parser error → Listener never runs
-- Type error → Code generation doesn't happen
-
-This is **one-pass compilation** - efficient and simple!
+- Each component has exactly one job, and each stage consumes only the previous stage's
+  output — no backtracking, no re-reading of the source.
+- Diagnostics carry source locations from the lexer all the way through to semantic errors.
+- The IR is always verifier-clean (every block terminated, types well-formed), which is why
+  the optimizer and backend can always be run on it.
+- The backend is a genuine in-process LLVM `TargetMachine`, making the compiler portable to
+  any LLVM-supported target with a one-line triple change.

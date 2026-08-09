@@ -1,156 +1,90 @@
-# C Compiler - Complete Pipeline
+# MiniC Compiler — C++ / LLVM
 
-A production-ready C-subset compiler with lexer, parser, AST, semantic analysis, and code generation pipeline producing LLVM IR and native assembly.
+A self-contained compiler for MiniC, a small C-like language, written in C++ on top of the
+[LLVM](https://llvm.org) C++ API (LLVM 22). The compiler is a classic five-stage pipeline —
+hand-written lexer, recursive-descent parser, AST, semantic analysis, and LLVM IR code
+generation — and can lower MiniC source all the way to ARM64 assembly or an object file
+using an in-process LLVM `TargetMachine`.
 
-## ✅ Build Status: WORKING
+## Highlights
 
-Compiler successfully:
-- ✅ Parses C-subset source into AST
-- ✅ Generates valid LLVM IR (arm64-apple-darwin23.5.0)
-- ✅ Emits ARM64 assembly via clang backend
-- ✅ Supports control flow (if/else), recursion, arrays, functions
-- ✅ Full semantic analysis and type handling
+- Hand-written **lexer** and **recursive-descent parser** (no parser generators).
+- Polymorphic **AST** with a separate semantic-analysis pass (symbol tables, type/void/array checks).
+- **LLVM IR** code generation via `IRBuilder`, with an **O2** optimization pass pipeline.
+- **ARM64 backend** emitted in-process through `TargetMachine` (no external `clang` subprocess needed).
+- **CFG visualizer** (`cfgviz`) that dumps Graphviz DOT for any function.
+- **42/42 automated tests** covering every pipeline stage, including end-to-end linking and running of generated object files.
 
-## Quick Start
+## Build Status
 
-### 1. Environment Setup
+All stages verified end-to-end on Apple Silicon (arm64-apple-darwin):
+
+- Lexing, parsing, AST, semantic analysis
+- LLVM IR emission and O2 optimization
+- ARM64 assembly and object-file emission
+- Object files link with `clang` and execute correctly (`fib(10) == 55`, `foo() == 10`, …)
+
+## Requirements
+
+- CMake ≥ 3.20
+- A C++17 compiler (Apple clang or GCC)
+- LLVM 22 development libraries (Homebrew: `brew install llvm`)
+
+## Building
 
 ```bash
-# Clone and enter directory
-cd MiniC-With-LLVM
-
-# Create Python 3.14+ virtual environment
-python3 -m venv venv
-source venv/bin/activate
-
-# Install dependencies
-pip install -r requirements.txt
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+  -DLLVM_DIR=/opt/homebrew/opt/llvm/lib/cmake/llvm
+cmake --build build -j8
 ```
 
-### 2. Run Compiler
+This produces two binaries:
+
+- `build/minic` — the compiler driver
+- `build/cfgviz` — the control-flow-graph visualizer
+
+## Usage
+
+```
+Usage: minic [options] <input.c>
+
+  --tokens   print the token stream
+  --ast      print the AST dump
+  --ir       print LLVM IR to stdout (default)
+  --optir    print LLVM IR after the O2 optimization pipeline
+  --asm      emit ARM64 assembly
+  --obj      emit an ARM64 object file
+  --cfg      emit a Graphviz DOT control-flow graph
+  -o <file>  output file for --asm / --obj / --cfg
+  --help     show this help
+```
+
+### Compile and run
 
 ```bash
-python3 compiler/cli.py examples/fibonacci.c
-# Responds to prompts: n (optimization), n (CFG graph)
-
-# Outputs:
-# - output.ll    (LLVM IR)
-# - output.asm   (ARM64 assembly)
+./build/minic --asm -o out.s examples/fibonacci.c   # ARM64 assembly
+./build/minic --obj -o out.o examples/fibonacci.c   # ARM64 object file
+clang out.o -o out && ./out; echo $?                # link & run → 55
 ```
 
-## Language Grammar (ANTLR4)
+### Inspect a pipeline stage
 
-**File:** `grammar/language.g4`
-
-```antlr
-grammar Language;
-
-program         : decl*;
-decl            : var_decl | fun_decl;
-var_decl        : type_spec IDENT ';'
-                | type_spec IDENT '[' NUM ']' ';'
-                | type_spec IDENT '=' NUM ';'
-                ;
-fun_decl        : type_spec IDENT '(' params ')' compound_stmt;
-params          : param (',' param)* | VOID;
-param           : type_spec IDENT | type_spec IDENT '[' ']';
-compound_stmt   : '{' var_decl* stmt* '}';
-stmt            : expr_stmt | compound_stmt | if_stmt | return_stmt | while_stmt;
-expr_stmt       : expr? ';';
-if_stmt         : IF '(' expr ')' stmt (ELSE stmt)?;
-while_stmt      : WHILE '(' expr ')' stmt;
-return_stmt     : RETURN expr ';';
-expr            : expr binop expr
-                | unop expr
-                | expr '[' expr ']'
-                | IDENT '(' exprs ')'
-                | '(' expr ')'
-                | IDENT
-                | NUM
-                ;
-exprs           : expr (',' expr)*;
-binop           : '+' | '-' | '*' | '/' | '%' | '&&' | '||' | '==' | '!=' | '<' | '>';
-unop            : '-' | '!' | '++' | '--';
-type_spec       : INT | VOID;
-
-VOID            : 'void';
-INT             : 'int';
-IF              : 'if';
-ELSE            : 'else';
-WHILE           : 'while';
-RETURN          : 'return';
-IDENT           : [a-zA-Z_][a-zA-Z0-9_]*;
-NUM             : [0-9]+;
-WS              : [ \t\n]+ -> skip;
+```bash
+./build/minic --tokens tests/fixtures/fib.c     # token stream
+./build/minic --ast    tests/fixtures/fib.c     # AST dump
+./build/minic --ir     tests/fixtures/fib.c     # LLVM IR
+./build/minic --optir  tests/fixtures/fib.c     # LLVM IR after O2
+./build/minic --cfg -o cfg.dot tests/fixtures/fib.c
+dot -Tpdf cfg.dot -o cfg.pdf                    # visualize the CFG
 ```
 
-## Lexical Tokens
+## Language
 
-**File:** `compiler/lexer.tokens`
+MiniC is a C subset supporting `int`/`void`, global and local variables, one-dimensional
+arrays, functions (including recursion), `if`/`else`, `while`, `return`, prefix `++`/`--`,
+and the operators `+ - * / % && || == != < >` with unary `-` and `!`.
 
-| Token | Pattern | Example |
-|-------|---------|---------|
-| INT | `'int'` | `int x;` |
-| VOID | `'void'` | `void func()` |
-| IF | `'if'` | `if (x > 0)` |
-| ELSE | `'else'` | `else { ... }` |
-| WHILE | `'while'` | `while (1)` |
-| RETURN | `'return'` | `return x;` |
-| IDENT | `[a-zA-Z_][a-zA-Z0-9_]*` | `my_var`, `fib` |
-| NUM | `[0-9]+` | `42`, `0`, `100` |
-| Operators | `+ - * / % && || == != < >` | `x + 1`, `a && b` |
-
-## Compilation Pipeline
-
-### Phase 1: Lexical Analysis (Lexer)
-
-**File:** `compiler/lexer.py`
-
-- Tokenizes input source code
-- Generated by ANTLR4 from grammar
-- Output: Token stream
-
-### Phase 2: Syntax Analysis (Parser)
-
-**File:** `compiler/parser.py`
-
-- Builds parse tree from token stream
-- Generated by ANTLR4 from grammar
-- Validates syntax according to grammar rules
-- Output: Parse tree (concrete syntax tree)
-
-### Phase 3: Semantic Analysis & Code Gen (Listener)
-
-**File:** `compiler/listener.py`
-
-- Walks parse tree using ParseTreeWalker
-- Builds Abstract Syntax Tree (AST)
-- Performs semantic analysis (type checking, symbol resolution)
-- Emits LLVM IR code via llvmlite
-- Output: LLVM IR module
-
-### Phase 4: Code Generation (AST Model)
-
-**File:** `compiler/ast_model.py`
-
-- AST node classes for all language constructs
-- LLVM IR generation methods (codeGenerate)
-- Symbol table management
-- Type system and variable tracking
-- Output: Machine code (via LLVM backend)
-
-### Phase 5: Backend (CLI + Clang)
-
-**File:** `compiler/cli.py`
-
-- Main entrypoint
-- Orchestrates lexer → parser → listener pipeline
-- Uses clang for final assembly compilation (ARM64)
-- Output: native assembly and LLVM IR files
-
-## Example: Fibonacci Compiler Output
-
-### Input (examples/fibonacci.c)
+Example — recursive Fibonacci (`examples/fibonacci.c`):
 
 ```c
 int fib(int n) {
@@ -166,205 +100,84 @@ int main() {
 }
 ```
 
-### Generated LLVM IR (output.ll)
-
-```llvm
-; ModuleID = ""
-target triple = "arm64-apple-darwin23.5.0"
-target datalayout = ""
-
-define i32 @"fib"(i32 %"n") {
-fib:
-  %"n.1" = alloca i32
-  store i32 %"n", i32* %"n.1"
-  %".4" = load i32, i32* %"n.1"
-  %".5" = icmp slt i32 %".4", 2
-  br i1 %".5", label %"fib.if", label %"fib.endif"
-fib.if:
-  %".7" = load i32, i32* %"n.1"
-  ret i32 %".7"
-fib.endif:
-  %".9" = load i32, i32* %"n.1"
-  %".10" = sub i32 %".9", 1
-  %".11" = call i32 @"fib"(i32 %".10")
-  %".12" = load i32, i32* %"n.1"
-  %".13" = sub i32 %".12", 2
-  %".14" = call i32 @"fib"(i32 %".13")
-  %".15" = add i32 %".11", %".14"
-  ret i32 %".15"
-}
-
-define i32 @"main"() {
-main:
-  %"k" = alloca i32
-  store i32 10, i32* %"k"
-  %"result" = alloca i32
-  %".3" = load i32, i32* %"k"
-  %".4" = call i32 @"fib"(i32 %".3")
-  store i32 %".4", i32* %"k"
-  %".6" = load i32, i32* %"k"
-  ret i32 %".6"
-}
-```
-
-### Generated ARM64 Assembly (output.asm)
-
-```asm
-        .section        __TEXT,__text,regular,pure_instructions
-        .build_version macos, 14, 0
-        .globl  _fib
-        .p2align        2
-_fib:
-        .cfi_startproc
-        sub     sp, sp, #32
-        stp     x29, x30, [sp, #16]
-        .cfi_def_cfa_offset 32
-        .cfi_offset w30, -8
-        .cfi_offset w29, -16
-        str     w0, [sp, #12]
-        ldr     w8, [sp, #12]
-        subs    w8, w8, #2
-        cset    w8, ge
-        tbnz    w8, #0, LBB0_2
-        b       LBB0_1
-LBB0_1:
-        ldr     w0, [sp, #12]
-        ldp     x29, x30, [sp, #16]
-        add     sp, sp, #32
-        ret
-LBB0_2:
-        ldr     w8, [sp, #12]
-        subs    w0, w8, #1
-        bl      _fib
-        str     w0, [sp, #8]
-        ldr     w8, [sp, #12]
-        subs    w0, w8, #2
-        bl      _fib
-        mov     x8, x0
-        ldr     w0, [sp, #8]
-        add     w0, w0, w8
-        ldp     x29, x30, [sp, #16]
-        add     sp, sp, #32
-        ret
-        .cfi_endproc
-        .globl  _main
-        .p2align        2
-_main:
-        .cfi_startproc
-        sub     sp, sp, #32
-        stp     x29, x30, [sp, #16]
-        .cfi_def_cfa_offset 32
-        .cfi_offset w30, -8
-        .cfi_offset w29, -16
-        mov     w8, #10
-        str     w8, [sp, #12]
-        ldr     w0, [sp, #12]
-        bl      _fib
-        str     w0, [sp, #12]
-        ldr     w0, [sp, #12]
-        ldp     x29, x30, [sp, #16]
-        add     sp, sp, #32
-        ret
-        .cfi_endproc
-.subsections_via_symbols
-```
-
-## Supported Language Features
-
-✅ **Data Types:** `int`, `void`  
-✅ **Variables:** Global, local, arrays  
-✅ **Functions:** Declaration, definition, recursion  
-✅ **Control Flow:** if/else, while loops, return  
-✅ **Operators:** Arithmetic (+, -, *, /, %), logical (&&, ||), comparison (==, !=, <, >)  
-✅ **Arrays:** 1D arrays with indexing  
-✅ **Expressions:** Binary ops, unary ops, function calls, array access  
-
 ## Architecture
 
 ```
-Source Code
-    ↓
-[Lexer] → Tokens
-    ↓
-[Parser] → Parse Tree
-    ↓
-[Listener] → AST + Symbol Table
-    ↓
-[AST CodeGen] → LLVM IR
-    ↓
-[Clang Backend] → ARM64 Assembly
-    ↓
-Native Code
+MiniC source (.c)
+    │
+    ▼
+┌────────────┐  Token stream   ┌──────────────────┐  AST   ┌───────────────┐
+│  Lexer     ├─────────────────►│  Parser          ├───────►│  AST (nodes)  │
+│  (hand-wr.)│                  │  (rec. descent)  │        └──────┬────────┘
+└────────────┘                  └──────────────────┘               │
+                                                     ┌─────────────▼─────────────┐
+                                                     │  SemanticAnalyzer         │
+                                                     │  (symbol tables, checks)  │
+                                                     └─────────────┬─────────────┘
+                                                                   │  validated AST
+                                                                   ▼
+                                                     ┌──────────────────────────┐
+                                                     │  CodeGen (IRBuilder)     │
+                                                     │  LLVM IR module          │
+                                                     └────────────┬─────────────┘
+                                                                  │
+                                             ┌────────────────────┴─────────────────────┐
+                                             ▼                                          ▼
+                               ┌─────────────────────────┐              ┌──────────────────────────┐
+                               │  O2 PassBuilder         │              │  TargetMachine            │
+                               │  (optimized IR)         │              │  (ARM64 asm / object)     │
+                               └─────────────────────────┘              └──────────────────────────┘
 ```
 
 ## Project Structure
 
 ```
 MiniC-With-LLVM/
-  compiler/
-    cli.py              # Entrypoint - orchestrates pipeline
-    lexer.py            # Generated lexer (ANTLR4)
-    parser.py           # Generated parser (ANTLR4)
-    listener.py         # Semantic analysis & IR generation
-    ast_model.py        # AST node classes & codegen
-    *.tokens            # Token metadata files
-  grammar/
-    language.g4         # ANTLR4 grammar definition
+  CMakeLists.txt            # Build: minic_core lib + minic/cfgviz executables
+  include/minic/
+    Token.h                 # Token kinds, tokenKindName
+    Lexer.h                 # Hand-written lexical analyzer
+    Parser.h                # Recursive-descent parser interface
+    AST.h                   # AST node hierarchy
+    SemanticAnalyzer.h      # Symbol tables and semantic checks
+    CodeGen.h               # LLVM IR lowering
+    CfgDump.h               # CFG → Graphviz DOT
+    Diagnostics.h           # Source diagnostics
+  src/
+    Token.cpp               # Token table
+    Lexer.cpp               # Scanner
+    Parser.cpp              # Precedence-climbing expression parser
+    AST.cpp                 # Node printing + type helpers
+    SemanticAnalyzer.cpp    # Two-pass symbol resolution
+    CodeGen.cpp             # IRBuilder-based lowering
+    CfgDump.cpp             # Per-function CFG dump
+    main.cpp                # CLI driver, IR emission, backend
+  tools/
+    cfgviz.cpp              # CFG visualizer tool
+  tests/
+    run_tests.sh            # 42-stage test driver
+    fixtures/               # 6 valid + 7 error programs
   examples/
-    fibonacci.c         # Recursive function example
-    foo.c               # Array & function call example
-  output.ll             # Generated LLVM IR
-  output.asm            # Generated assembly
-  requirements.txt      # Python dependencies
-  .gitignore
-  README.md
+    fibonacci.c             # Recursion example
+    foo.c                   # Arrays + function calls example
 ```
 
-## File Sizes & Output Metrics
+## Testing
 
-| File | Lines | Bytes | Purpose |
-|------|-------|-------|---------|
-| output.ll | 38 | 850 | LLVM IR (fibonacci) |
-| output.asm | 61 | 1.7K | ARM64 assembly (fibonacci) |
-| compiler/parser.py | 1645 | - | Parser (ANTLR generated) |
-| compiler/listener.py | 407 | - | Semantic analysis |
-| compiler/ast_model.py | 373 | - | AST & codegen |
-
-## Test Results
-
-### Fibonacci Test (fibonacci.c)
-```
-✅ Parsing: PASS
-✅ AST generation: PASS
-✅ LLVM IR emission: PASS
-✅ Assembly generation: PASS
-✅ Semantic analysis: PASS
+```bash
+ctest --test-dir build --output-on-failure
+# or, directly:
+bash tests/run_tests.sh ./build/minic ./build/cfgviz tests/fixtures examples
 ```
 
-### Arithmetic + Arrays Test (foo.c)
-```
-✅ Parsing: PASS
-✅ Array declarations: PASS
-✅ Array indexing: PASS
-✅ Function calls: PASS
-✅ Variable tracking: PASS
-```
-
-## Known Capabilities
-
-- ✅ Multi-function compilation
-- ✅ Recursive function calls
-- ✅ Local and global variables
-- ✅ Array declarations and access
-- ✅ Control flow (if/else, while)
-- ✅ Type checking and symbol resolution
-- ✅ LLVM IR optimization ready
-- ✅ Native code generation (arm64)
+The suite exercises every stage — token patterns, AST structure, semantic diagnostics,
+LLVM IR shape, O2 optimization results, ARM64 assembly content, CFG output, and
+end-to-end execution of linked object files (with expected exit codes).
 
 ## Notes
 
-- Compiler generates unoptimized IR by default
-- Clang integration for robust assembly emission
-- Full symbol table and type tracking
-- No memory leaks or fallback paths
-- Complete end-to-end pipeline validation
+- The AST carries source locations, so semantic and codegen errors point at the offending token.
+- Arrays are `[N x i32]` types — zero-initialized globals for global arrays, entry-block
+  allocas for locals — and access lowers to `getelementptr` + `load`/`store`.
+- The backend targets the host CPU by default (`llvm::sys::getDefaultTargetTriple()`) and emits
+  relocatable, PIC-compatible object files with proper Mach-O symbol mangling (`_fib`, `_main`).

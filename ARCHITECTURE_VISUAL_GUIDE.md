@@ -1,398 +1,218 @@
-# 🎨 VISUAL ARCHITECTURE & QUICK REFERENCE
+# Visual Architecture & Quick Reference
 
-## 📊 ARCHITECTURE DIAGRAM
+A quick-reference guide to the C++/LLVM MiniC compiler — how the pieces fit together,
+what each file is responsible for, and the vocabulary you need to talk about it.
 
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                      YOUR C SOURCE CODE                          │
-│                      examples/fibonacci.c                        │
-│                                                                   │
-│  int fib(int n) { if (n < 2) return n; ... }                   │
-└──────────────────────────┬──────────────────────────────────────┘
-                           │ (raw characters)
-                           ▼
-┌──────────────────────────────────────────────────────────────────┐
-│  1️⃣ LEXER (compiler/lexer.py)                                     │
-│  ────────────────────────────────                                 │
-│  • Scans character by character                                  │
-│  • Recognizes patterns (keywords, numbers, operators)           │
-│  • Generates: TOKENS                                            │
-│                                                                   │
-│  Example: "int fib" → [INT, IDENT(fib)]                         │
-└──────────────────────────┬──────────────────────────────────────┘
-                           │ (token stream)
-                           ▼
-┌──────────────────────────────────────────────────────────────────┐
-│  2️⃣ PARSER (compiler/parser.py)                                   │
-│  ─────────────────────────────                                    │
-│  • Uses ANTLR grammar (grammar/language.g4)                      │
-│  • Matches tokens against grammar rules                          │
-│  • Generates: PARSE TREE                                         │
-│                                                                   │
-│  Example: program → fun_decl → compound_stmt → if_stmt          │
-└──────────────────────────┬──────────────────────────────────────┘
-                           │ (parse tree)
-                           ▼
-┌──────────────────────────────────────────────────────────────────┐
-│  3️⃣ LISTENER (compiler/listener.py)                              │
-│  ──────────────────────────────────                               │
-│  • Walks the parse tree                                          │
-│  • Builds SYMBOL TABLE (variable/function info)                 │
-│  • Type checking and semantic validation                         │
-│  • Calls AST.codeGenerate() for each node                        │
-│  • Generates: LLVM IR                                            │
-│                                                                   │
-│  Creates: output.ll (LLVM intermediate representation)           │
-└──────────────────────────┬──────────────────────────────────────┘
-                           │ (LLVM IR)
-                           ▼
-┌──────────────────────────────────────────────────────────────────┐
-│  4️⃣ OPTIMIZER (Clang -O3)                                         │
-│  ──────────────────────                                           │
-│  • Dead code elimination                                         │
-│  • Constant folding                                              │
-│  • Register allocation                                           │
-│  • Generates: OPTIMIZED ASSEMBLY                                 │
-│                                                                   │
-│  Creates: output_opt.ll (optimized IR)                           │
-└──────────────────────────┬──────────────────────────────────────┘
-                           │ (optimized IR)
-                           ▼
-┌──────────────────────────────────────────────────────────────────┐
-│  5️⃣ CODE GENERATOR (Clang backend)                                │
-│  ─────────────────────────────────                                │
-│  • Compiles LLVM IR to ARM64 assembly                            │
-│  • Target: arm64-apple-darwin23.5.0 (macOS)                      │
-│  • Generates: NATIVE ASSEMBLY                                    │
-│                                                                   │
-│  Creates: output.asm (executable ARM64 code)                     │
-└──────────────────────────┬──────────────────────────────────────┘
-                           │ (native assembly)
-                           ▼
-┌──────────────────────────────────────────────────────────────────┐
-│                      EXECUTABLE CODE                              │
-│              Runs directly on Apple Silicon Mac                   │
-│                                                                   │
-│  _fib:                   ; Function label                         │
-│      sub     sp, sp, #32 ; Allocate stack                        │
-│      ...                 ; Function code                         │
-│      ret                 ; Return                                │
-└──────────────────────────────────────────────────────────────────┘
-```
-
----
-
-## 📁 FILE STRUCTURE & RESPONSIBILITIES
+## Architecture Diagram
 
 ```
-compiler/
-│
-├── 🔧 cli.py (42 lines)
-│   ├── ENTRY POINT - main program
-│   ├── Reads: examples/fibonacci.c
-│   ├── Creates: Lexer → Parser → Listener pipeline
-│   ├── Orchestrates: All compilation phases
-│   └── Outputs: output.ll, output.asm
-│
-├── 🔍 lexer.py (173 lines) [GENERATED]
-│   ├── Created by: ANTLR4 from language.g4
-│   ├── Input: Raw character stream
-│   ├── Recognizes: Keywords (int, if, etc), identifiers, operators
-│   ├── Output: Token stream
-│   └── Example: "int" → Token(INT, "int")
-│
-├── 📐 parser.py (1645 lines) [GENERATED]
-│   ├── Created by: ANTLR4 from language.g4
-│   ├── Input: Token stream from lexer
-│   ├── Validates: Tokens match grammar rules
-│   ├── Output: Parse tree
-│   └── Example: Matches fun_decl rule for "int fib(...) {...}"
-│
-├── 👂 listener.py (407 lines) [CUSTOM CODE]
-│   ├── Walks: Parse tree from parser
-│   ├── Builds: Symbol table (variables, functions)
-│   ├── Validates: Type checking, semantic analysis
-│   ├── Generates: LLVM IR via AST.codeGenerate()
-│   └── Output: LLVM module (output.ll)
-│
-├── 🌳 ast_model.py (373 lines) [CUSTOM CODE]
-│   ├── Defines: AST node classes
-│   ├── Each class: Has codeGenerate(module) method
-│   ├── Examples:
-│   │   ├── FunctionAST → generates "define i32 @name(...)"
-│   │   ├── ReturnAST → generates "ret i32 value"
-│   │   ├── BinaryAST → generates "add i32 a, b"
-│   │   └── ArrayAccessAST → generates "getelementptr"
-│   └── Used by: Listener to emit LLVM IR
-│
-├── 📋 lexer.tokens & language.tokens
-│   ├── Token metadata files
-│   ├── Lists: All token types and values
-│   └── Auto-generated: By ANTLR4
-│
-└── 📂 grammar/
-    │
-    └── 📝 language.g4 (102 lines) [GRAMMAR]
-        ├── Defines: Syntax rules for C-subset
-        ├── Lexer rules: VOID, INT, IF, keywords, operators
-        ├── Parser rules: program, decl, expr, stmt, etc.
-        ├── Used by: ANTLR4 to generate lexer.py + parser.py
-        └── Grammar enforces: Proper C-subset syntax
+                        MiniC source (.c)
+                              │
+                              ▼
+                  ┌─────────────────────────┐
+                  │  Lexer  (hand-written)  │   src/Lexer.cpp
+                  │  characters → tokens    │
+                  └────────────┬────────────┘
+                               │  Token stream
+                               ▼
+                  ┌──────────────────────────────┐
+                  │  Parser  (recursive descent) │   src/Parser.cpp
+                  │  tokens → AST                │
+                  └────────────┬─────────────────┘
+                               │  Abstract Syntax Tree
+                               ▼
+                  ┌───────────────────────────────────────┐
+                  │  SemanticAnalyzer                     │   src/SemanticAnalyzer.cpp
+                  │  symbol tables, scope, type / void /  │
+                  │  array / arg-count checks             │
+                  └────────────┬──────────────────────────┘
+                               │  validated AST
+                               ▼
+                  ┌──────────────────────────────┐
+                  │  CodeGen  (IRBuilder)        │   src/CodeGen.cpp
+                  │  AST → LLVM IR module        │
+                  └────────────┬─────────────────┘
+                               │
+                 ┌─────────────┴─────────────┐
+                 ▼                           ▼
+      ┌─────────────────────────┐   ┌──────────────────────────┐
+      │  O2 optimization        │   │  TargetMachine           │   src/main.cpp
+      │  PassBuilder pipeline   │   │  ARM64 .s / .o emission  │
+      └─────────────────────────┘   └──────────────────────────┘
+                 └─────────────┬─────────────┘
+                               ▼
+              optimized LLVM IR / native ARM64 output
 ```
 
----
+Data flows in one direction: **source → tokens → AST → validated AST → LLVM IR → target code**.
+There is no backtracking between stages; each stage consumes the previous stage's output.
 
-## 🔄 COMPILATION PHASE OVERVIEW
+## File Structure & Responsibilities
 
-### **PHASE 1: LEXICAL ANALYSIS**
-```
-Input:     "int fib(int n)"
-Lexer:     Character-by-character scan
-Output:    [INT] [IDENT(fib)] [LPAREN] [INT] [IDENT(n)] [RPAREN]
-File:      lexer.py (generated from grammar)
-```
+| File | Stage | Responsibility |
+|------|-------|----------------|
+| `include/minic/Token.h` + `src/Token.cpp` | 1 | Token kinds, names, `tokenKindName()` |
+| `include/minic/Lexer.h` + `src/Lexer.cpp` | 1 | Hand-written scanner |
+| `include/minic/Parser.h` + `src/Parser.cpp` | 2 | Recursive-descent parser |
+| `include/minic/AST.h` + `src/AST.cpp` | 2–3 | AST node hierarchy + dump |
+| `include/minic/SemanticAnalyzer.h` + `src/SemanticAnalyzer.cpp` | 3 | Symbol tables & checks |
+| `include/minic/CodeGen.h` + `src/CodeGen.cpp` | 4 | LLVM IR lowering |
+| `include/minic/CfgDump.h` + `src/CfgDump.cpp` | 4–5 | CFG → Graphviz DOT |
+| `include/minic/Diagnostics.h` | all | Source-located error reporting |
+| `src/main.cpp` | 5 | CLI, optimizer, ARM64 backend |
+| `tools/cfgviz.cpp` | 5 | Standalone CFG visualizer |
+| `CMakeLists.txt` | — | Build: `minic_core` lib + `minic`/`cfgviz` exes |
+| `tests/run_tests.sh` | — | 42-case test driver |
+| `tests/fixtures/*.c` | — | 6 valid + 7 error programs |
 
-### **PHASE 2: SYNTAX ANALYSIS**
-```
-Input:     Token stream
-Parser:    Matches tokens to grammar rules
-Output:    Parse tree with nodes
-File:      parser.py (generated from grammar)
-           grammar/language.g4 (defines rules)
-```
+## Compilation Phase Overview
 
-### **PHASE 3: SEMANTIC ANALYSIS**
-```
-Input:     Parse tree
-Listener:  Walks tree, builds symbol table
-Output:    Symbol table {fib→func, n→int}
-File:      listener.py (custom code)
-```
+### Phase 1: Lexical Analysis — `src/Lexer.cpp`
+Reads the source character by character and groups characters into **tokens**: keywords
+(`int`, `void`, `if`, `else`, `while`, `return`), identifiers, integer literals
+(decimal/octal/hex), and operators/punctuation. Each token carries its kind, lexeme,
+and a `(line, column)` location used for diagnostics.
 
-### **PHASE 4: INTERMEDIATE CODE GENERATION**
-```
-Input:     Parse tree + Symbol table
-AST:       Each node generates LLVM IR
-Output:    LLVM IR (output.ll)
-File:      ast_model.py (defines AST nodes)
-           listener.py (calls codeGenerate)
-```
+### Phase 2: Syntax Analysis — `src/Parser.cpp`
+A hand-written recursive-descent parser. Expressions use precedence climbing so
+`a + b * c` binds correctly. It produces the **AST** — a tree of typed C++ nodes, each
+holding its source location.
 
-### **PHASE 5: OPTIMIZATION**
-```
-Input:     LLVM IR (output.ll)
-Tool:      Clang -O3
-Output:    Optimized assembly (output_opt.ll)
-Process:   Dead code elimination, constant folding, etc.
-```
+### Phase 3: Semantic Analysis — `src/SemanticAnalyzer.cpp`
+Two passes over the AST:
+1. Collect every function and its arity into a global symbol table.
+2. Walk statements/expressions, maintaining per-scope local symbol tables, checking that
+   every identifier is defined, every call matches its arity, `void` is not used for
+   variables, array indexing is applied only to arrays, and no duplicate definitions exist.
 
-### **PHASE 6: CODE GENERATION**
-```
-Input:     Optimized IR
-Tool:      Clang backend
-Output:    ARM64 native assembly (output.asm)
-Target:    arm64-apple-darwin23.5.0
-```
+### Phase 4: Intermediate Code Generation — `src/CodeGen.cpp`
+Walks the validated AST with an `IRBuilder`, lowering each construct to LLVM IR:
+allocas for locals, `icmp`/`zext`/`br` for conditions, `getelementptr` for array access,
+`call` for function calls. Every function ends with at least a `ret` (dead blocks are
+handled), so the IR is always well-formed.
 
----
+### Phase 5: Optimization — `src/main.cpp`
+Runs the LLVM **O2** pass pipeline (`PassBuilder`) over the module via the new pass manager.
 
-## 🎯 QUICK REFERENCE: WHAT EACH FILE DOES
+### Phase 6: Code Generation (backend) — `src/main.cpp`
+Configures an in-process `TargetMachine` for the host triple (ARM64), sets the module
+data layout, and emits either assembly or a relocatable Mach-O object file with a
+`legacy::PassManager`. The result links directly with `clang` and runs as a native binary.
 
-### **lexer.py** 
-"Splits source code into words"
-```
-Input:  int fib ( int n ) {
-Output: INT IDENT(fib) LPAREN INT IDENT(n) RPAREN LBRACE
-```
+## Quick Reference: What Each File Does
 
-### **parser.py**
-"Checks if words follow grammar rules"
-```
-Input:  [INT, IDENT(fib), LPAREN, INT, IDENT(n), RPAREN, ...]
-Check:  Does this match "fun_decl" rule?
-        fun_decl: INT IDENT LPAREN params RPAREN compound_stmt
-Output: Yes! Here's the parse tree
-```
+### `src/Lexer.cpp`
+`Lexer::next()` — the scanner. Skips whitespace/comments, maps keywords by string lookup,
+handles number prefixes (`0x`, leading `0` for octal), and raises a diagnostic with a
+`(line, col)` location on unknown characters.
 
-### **language.g4**
-"Dictionary of grammar rules"
-```
-Defines: How lexer recognizes tokens (INT, IDENT, etc)
-Defines: How parser assembles tokens into programs
-Used by: ANTLR4 to auto-generate lexer.py and parser.py
-```
+### `src/Parser.cpp`
+`parseProgram()` → `parseDeclaration()` → `parseStatement()` → `parseExpression()`
+(precedence climbing). Every parse error is reported with a token location and returns
+`nullptr`, so `main.cpp` can exit with a diagnostic instead of crashing.
 
-### **listener.py**
-"Walks parse tree and remembers things"
-```
-Remembers: Variables (int k), Functions (fib), Types (i32)
-Checks:    Is variable used before declared?
-           Are function arguments the right type?
-Calls:     ast_model.codeGenerate() to create LLVM IR
-Output:    LLVM IR file (output.ll)
-```
+### `src/SemanticAnalyzer.cpp`
+The core check: `analyze()` runs the two passes above and appends errors to a
+`Diagnostics` collection. `main.cpp` stops before codegen if any are present.
 
-### **ast_model.py**
-"Classes that know how to generate LLVM code"
-```
-FunctionAST:     Knows how to generate "define i32 @name(...)"
-ReturnAST:       Knows how to generate "ret i32 value"
-BinaryAST:       Knows how to generate "add i32 a, b"
-ArrayAccessAST:  Knows how to generate "getelementptr"
-```
+### `src/CodeGen.cpp`
+`CodeGen::run()` builds the `llvm::Module`, declares all functions first, then lowers each
+function body with a fresh `IRBuilder`. Return types, parameter types, and array GEPs are
+all taken from the symbol-table-validated AST, so the IR never contains invalid types.
 
-### **cli.py**
-"The boss that coordinates everything"
-```
-1. Create Lexer
-2. Create Parser
-3. Walk parse tree with Listener
-4. Print IR (output.ll)
-5. Optimize with Clang
-6. Generate assembly
-```
+### `src/main.cpp`
+Parses CLI flags, runs the selected stages, and drives the optimizer + `TargetMachine`.
+It is also where the raw output streams are managed — the backend stream is flushed by its
+destructor rather than an explicit `close()`.
 
----
+### `tools/cfgviz.cpp`
+Reads an `.o`/`.ll` file, walks each function with `llvm::DominatorTree`-based block
+iterators (via the LLVM CFG API), and writes a Graphviz DOT file with one node per basic
+block and edges for terminators.
 
-## 🔑 KEY CONCEPTS
+## Key Concepts
 
-### **Token**
-A meaningful unit of source code
-```
-Examples: INT keyword, IDENT name, PLUS operator
-Created by: Lexer
-Used by: Parser
+### Token
+A `(kind, lexeme, line, column)` triple. The lexer's whole job is to turn text into
+tokens; nothing after the lexer ever looks at raw characters again.
+
+### Abstract Syntax Tree (AST)
+A C++ class hierarchy (`Expr`, `Stmt`, `Decl`, …) representing the *meaning* of the
+program, not its text. `Stmt` subclasses include `CompoundStmt`, `IfStmt`, `WhileStmt`,
+`ReturnStmt`; `Expr` subclasses include `BinaryExpr`, `UnaryExpr`, `CallExpr`,
+`IdentExpr`, `LiteralExpr`, `AssignExpr`, `IndexExpr`.
+
+### Symbol Table
+Maps identifier names to information (kind: function/local/param/array; type). The
+semantic analyzer maintains one global function table and a stack of scoped local tables.
+
+### LLVM IR
+A typed, SSA intermediate representation. Sample lowering of `n < 2`:
+
+```llvm
+%0 = load i32, ptr %n1, align 4
+%1 = icmp slt i32 %0, 2
+%2 = zext i1 %1 to i32
+%3 = icmp ne i32 %2, 0
+br i1 %3, label %then, label %else
 ```
 
-### **Parse Tree**
-Tree structure showing how source code matches grammar
-```
-     program
-       |
-    fun_decl
-   /  |  | \
-INT IDENT ( params )
-    fib   int n
-```
+### Assembly
+The final human-readable form, emitted by the LLVM backend with Mach-O symbol mangling
+(`_fib`, `_main`) so it links on macOS:
 
-### **Symbol Table**
-Database of variables and functions
-```
-{
-  'fib':    {type: function, params: [i32], return: i32},
-  'n':      {type: i32, scope: local},
-  'k':      {type: i32, scope: local}
-}
-```
-
-### **LLVM IR**
-Human-readable intermediate representation
-```
-define i32 @fib(i32 %n) {
-  %result = add i32 1, 2
-  ret i32 %result
-}
-```
-
-### **Assembly**
-CPU-specific machine code
-```
+```asm
 _fib:
-  sub     sp, sp, #32     ; Allocate stack
-  bl      _fib             ; Call function
-  ret                      ; Return
+	stp	x20, x19, [sp, #-32]!
+	cmp	w0, #2
+	b.ge	LBB0_2
+	...
+_main:
+	mov	w0, #10
+	b	_fib
 ```
 
----
+## Interview Cheat Sheet
 
-## 💡 INTERVIEW CHEAT SHEET
+**Why not ANTLR/parser generators?** A hand-written lexer and recursive-descent parser are
+deterministic, easier to debug, have predictable performance, and produce precise error
+messages with source locations — and they show a deeper understanding of compilation.
 
-**Q: Walk me through what happens when I compile fibonacci.c**
+**Why LLVM C++ API instead of clang subprocess?** The whole pipeline stays in one process:
+parse → analyze → IR → optimize → emit, all through the LLVM libraries. No fragile
+string-based handoff to `clang -emit-llvm`.
 
-A: "5 phases:
-1. **Lexer** scans 'int fib' → produces tokens
-2. **Parser** matches tokens to grammar rules → produces parse tree
-3. **Listener** walks tree, builds symbol table, calls codeGenerate
-4. **AST** generates LLVM IR (intermediate representation)
-5. **Clang** compiles IR to ARM64 native assembly"
+**How is ARM64 assembly produced?** `TargetRegistry::lookupTarget` + `TargetMachine` for the
+host triple; the module's data layout is set from the target; a `legacy::PassManager` runs
+`addPassesToEmitFile` into a `raw_fd_ostream`.
 
----
+**How is the IR optimized?** The new pass manager: `PassBuilder` with the `O2` level,
+creating a module + function analysis managers and running `buildPerModuleDefaultPipeline`.
 
-**Q: What's in output.ll?**
+**How do arrays work?** Arrays are `[N x i32]` types — zero-initialized globals for
+global arrays, entry-block allocas for locals — and indexing lowers to `getelementptr` +
+`load`/`store`.
 
-A: "LLVM Intermediate Representation - a machine-independent, human-readable form of code. Shows functions, basic blocks, operations. Optimizable but not yet runnable."
+**How is `void` handled?** `void` is only legal for functions and `void` params; declaring
+a `void` variable is a semantic error. Void functions may omit `return`.
 
----
-
-**Q: What's in output.asm?**
-
-A: "ARM64 native assembly - CPU-specific instructions that run directly on the Mac's Apple Silicon processor."
-
----
-
-**Q: How do you handle recursion?**
-
-A: "LLVM IR has a 'call' instruction that handles function calls naturally. Each call gets its own stack frame via 'alloca'. Works automatically - recursion just falls out."
-
----
-
-**Q: How do arrays work?**
-
-A: "Arrays are allocated as blocks of memory using 'alloca'. Indexing uses 'getelementptr' to calculate the address (base + index*element_size), then load/store."
-
----
-
-**Q: What's the symbol table for?**
-
-A: "Tracks variable and function definitions. When I see 'x = 5', I check if 'x' is declared. When I see 'fib(k)', I check if 'fib' is declared and if argument types match."
-
----
-
-## 📊 EXECUTION FLOW SUMMARY
+## Execution Flow Summary
 
 ```
-cli.py
-  ├─→ Reads: examples/fibonacci.c
-  │
-  ├─→ Creates: Lexer
-  │   ├─ Uses: lexer.py (from grammar/language.g4)
-  │   └─ Produces: Token stream
-  │
-  ├─→ Creates: Parser
-  │   ├─ Uses: parser.py (from grammar/language.g4)
-  │   ├─ Uses: Token stream from Lexer
-  │   └─ Produces: Parse tree
-  │
-  ├─→ Creates: Listener
-  │   ├─ Uses: ParseTreeWalker
-  │   ├─ Walks: Parse tree
-  │   ├─ Calls: ast_model.codeGenerate() for each node
-  │   └─ Produces: LLVM IR module
-  │
-  ├─→ Saves: output.ll (LLVM IR)
-  │
-  ├─→ Optimizes: Clang -O3
-  │   ├─ Input: output.ll
-  │   └─ Output: Optimized assembly
-  │
-  └─→ Compiles: Clang backend
-      ├─ Input: Optimized IR
-      └─ Output: output.asm (ARM64 assembly)
+$ minic --optir examples/fibonacci.c
+lexer      → 28 tokens (INT, IDENT 'fib', …, RETURN, IDENT 'fib', …)
+parser     → Program(FunctionDecl(fib), FunctionDecl(main))
+semantics  → 2 functions, 1 param, 0 errors
+codegen    → define i32 @fib(i32 %n) { … }, define i32 @main() { … }
+optimize   → O2 folds the recursion into a loop; `@fib(i32 10)` tail-called from main
+backend    → .s / .o for arm64-apple-darwin
+run        → clang link, exit code 55 (fib(10))
 ```
 
----
+## Everything You Need to Know
 
-## ✅ EVERYTHING YOU NEED TO KNOW
-
-| Concept | File | Purpose |
-|---------|------|---------|
-| Tokenization | lexer.py | Split code into tokens |
-| Grammar | language.g4 | Define syntax rules |
-| Parsing | parser.py | Build parse tree |
-| Symbol Table | listener.py | Track vars/functions |
-| Type Checking | listener.py | Validate types |
-| IR Generation | ast_model.py | Generate LLVM code |
-| Optimization | Clang | Optimize IR |
-| Code Gen | Clang | Compile to ARM64 |
-
-**That's it! Master these 8 things and you understand the whole compiler!** 🚀
+- One-directional, five-stage pipeline in a single C++ binary.
+- Every stage is independently invocable from the CLI (`--tokens/--ast/--ir/--optir/--asm/--obj/--cfg`).
+- Errors are semantic and source-located; invalid programs never reach codegen.
+- Backend is a real LLVM `TargetMachine`, not a subprocess.
+- 42 automated tests including end-to-end link + execute.
